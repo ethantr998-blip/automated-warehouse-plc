@@ -1,0 +1,830 @@
+DATA_BLOCK "DB_Warehouse"
+{ S7_Optimized_Access := 'FALSE' }
+VERSION : 0.1
+NON_RETAIN
+   VAR
+      Slots : Array[1..54] of Int;
+      TotalStored : Int;
+      CurrentStep : Int;
+      ActiveSlot : Int;
+      FaultCode : Int;
+      Web_Cmd : Int;
+      Web_TargetSlot : Int;
+      TargetPosition : DInt;
+      OrderSeq : DInt;
+      AutoStoreEnable : Bool := TRUE;
+      SystemRunning : Bool;
+      ModeAuto : Bool;
+      FaultActive : Bool;
+      EStopActive : Bool;
+      CraneBusy : Bool;
+      BoxAtEntry : Bool;
+      BoxAtLoad : Bool;
+      BoxAtUnload : Bool;
+      BoxAtExit : Bool;
+      CraneMovingX : Bool;
+      CraneMovingZ : Bool;
+      ForkAtLeft : Bool;
+      ForkAtMiddle : Bool;
+      ForkAtRight : Bool;
+      LiftActive : Bool;
+      SlotOrder : Array[1..54] of DInt;
+      Stats_StoredCount : DInt;
+      Stats_RetrievedCount : DInt;
+   END_VAR
+
+BEGIN
+   AutoStoreEnable := TRUE;
+END_DATA_BLOCK
+
+FUNCTION_BLOCK "FB_Warehouse_Control"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_INPUT
+      i_AtEntry : Bool;
+      i_AtLoad : Bool;
+      i_AtLeft : Bool;
+      i_AtMiddle : Bool;
+      i_AtRight : Bool;
+      i_AtUnload : Bool;
+      i_AtExit : Bool;
+      i_MovingX : Bool;
+      i_MovingZ : Bool;
+      i_Start : Bool;
+      i_Reset : Bool;
+      i_Stop : Bool;
+      i_EStop : Bool;
+      i_Auto : Bool;
+      i_FioRunning : Bool;
+   END_VAR
+
+   VAR_OUTPUT
+      q_EntryConv : Bool;
+      q_LoadConv : Bool;
+      q_ForksLeft : Bool;
+      q_ForksRight : Bool;
+      q_Lift : Bool;
+      q_UnloadConv : Bool;
+      q_ExitConv : Bool;
+      q_StartLight : Bool;
+      q_ResetLight : Bool;
+      q_StopLight : Bool;
+      q_TargetPos : DInt;
+   END_VAR
+
+   VAR
+      tCraneSettle {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      tLiftWait {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      tExitRun {InstructionName := 'TOF_TIME'; LibVersion := '1.0'} : TOF_TIME;
+      tUnloadTimeout {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      tBlink {InstructionName := 'TON_TIME'; LibVersion := '1.0'} : TON_TIME;
+      Step : Int := 0;
+      ActiveSlot : Int := 0;
+      InterruptedStep : Int := 0; // Step whose lift move was cut short by E-Stop
+      SystemRunning : Bool := FALSE;
+      CycleStopPending : Bool := FALSE;
+      FaultActive : Bool := FALSE;
+      FaultCode : Int := 0;
+      PrevStart : Bool := FALSE;
+      PrevReset : Bool := FALSE;
+      PrevFioRun : Bool := FALSE;
+      BlinkBit : Bool := FALSE;
+      LatchLift : Bool := FALSE;
+      HasPallet : Bool := FALSE;
+      UnloadPending : Bool := FALSE;
+      TargetPosCmd : DInt := 0;
+      cmdForksLeft : Bool := FALSE;
+      cmdForksRight : Bool := FALSE;
+      enCraneTimer : Bool := FALSE;
+      enLiftTimer : Bool := FALSE;
+   END_VAR
+
+   VAR_TEMP
+      BoxAtEntry : Bool;
+      BoxAtLoad : Bool;
+      BoxAtUnload : Bool;
+      BoxAtExit : Bool;
+      StopPressed : Bool;
+      EStopTripped : Bool;
+      StartEdge : Bool;
+      ResetEdge : Bool;
+      webStart : Bool;
+      webStop : Bool;
+      webReset : Bool;
+      webStoreCmd : Bool;
+      webRetSpecCmd : Bool;
+      webRetFifoCmd : Bool;
+      webClearInv : Bool;
+      WebCmd : Int;
+      WebSlot : Int;
+      UnloadFree : Bool;
+      AllowLoadFeed : Bool;
+      UnloadSafe : Bool;
+      i : Int;
+      FoundSlot : Int;
+      MinOrder : DInt;
+      CountStored : Int;
+   END_VAR
+
+BEGIN
+   // =========================================================================
+   // 1. Normalize Normally-Closed (NC) signals & edge detection
+   //    Retroreflective sensors: 1 = beam clear, 0 = box present
+   //    Stop & E-Stop buttons:   1 = normal,     0 = pressed / tripped
+   // =========================================================================
+   #BoxAtEntry   := NOT #i_AtEntry;
+   #BoxAtLoad    := NOT #i_AtLoad;
+   #BoxAtUnload  := NOT #i_AtUnload;
+   #BoxAtExit    := NOT #i_AtExit;
+   #StopPressed  := NOT #i_Stop;
+   #EStopTripped := NOT #i_EStop;
+
+   #StartEdge := #i_Start AND (NOT #PrevStart);
+   #ResetEdge := #i_Reset AND (NOT #PrevReset);
+   #PrevStart := #i_Start;
+   #PrevReset := #i_Reset;
+
+   // =========================================================================
+   // 2. Decode optional Web WMS commands (used in Milestone 4)
+   //    0=Idle, 1=Store, 2=Retrieve Slot, 3=Retrieve FIFO,
+   //    10=Start, 11=Stop, 12=Reset/Home, 13=Clear Inventory
+   // =========================================================================
+   #webStoreCmd   := FALSE;
+   #webRetSpecCmd := FALSE;
+   #webRetFifoCmd := FALSE;
+   #webStart      := FALSE;
+   #webStop       := FALSE;
+   #webReset      := FALSE;
+   #webClearInv   := FALSE;
+
+   // Read the mailbox once per scan: the web server may write while OB1 is running
+   #WebCmd  := "DB_Warehouse".Web_Cmd;
+   #WebSlot := "DB_Warehouse".Web_TargetSlot;
+
+   CASE #WebCmd OF
+      1:  #webStoreCmd   := TRUE;
+      2:  #webRetSpecCmd := TRUE;
+      3:  #webRetFifoCmd := TRUE;
+      10: #webStart      := TRUE;
+      11: #webStop       := TRUE;
+      12: #webReset      := TRUE;
+      13: #webClearInv   := TRUE;
+   END_CASE;
+
+   // Clear instant control commands immediately after latching
+   IF (#WebCmd >= 10) AND (#WebCmd <= 13) THEN
+      "DB_Warehouse".Web_Cmd := 0;
+   END_IF;
+
+   // Handle Clear Inventory command safely only when idle
+   IF #webClearInv AND (#Step = 0) THEN
+      FOR #i := 1 TO 54 DO
+         "DB_Warehouse".Slots[#i] := 0;
+         "DB_Warehouse".SlotOrder[#i] := 0;
+      END_FOR;
+      "DB_Warehouse".OrderSeq := 0;
+      "DB_Warehouse".Stats_StoredCount := 0;
+      "DB_Warehouse".Stats_RetrievedCount := 0;
+      IF #FaultCode = 2 THEN
+         #FaultActive := FALSE;
+         #FaultCode := 0;
+      END_IF;
+   END_IF;
+
+   // Reset active motion state if Factory I/O simulation stops running
+   IF (NOT #i_FioRunning) AND #PrevFioRun THEN
+      #Step := 0;
+      #ActiveSlot := 0;
+      #InterruptedStep := 0;
+      #SystemRunning := FALSE;
+      #CycleStopPending := FALSE;
+      #FaultActive := FALSE;
+      #FaultCode := 0;
+      #cmdForksLeft := FALSE;
+      #cmdForksRight := FALSE;
+      #LatchLift := FALSE;
+      #HasPallet := FALSE;
+      #UnloadPending := FALSE;
+      #TargetPosCmd := 55;
+      #enCraneTimer := FALSE;
+      #enLiftTimer := FALSE;
+   END_IF;
+   #PrevFioRun := #i_FioRunning;
+
+   // =========================================================================
+   // 3. 1 Hz blink generator for Reset / Fault indicator lamp
+   // =========================================================================
+   #tBlink(IN := NOT #tBlink.Q, PT := T#500ms);
+   IF #tBlink.Q THEN
+      #BlinkBit := NOT #BlinkBit;
+   END_IF;
+
+   // =========================================================================
+   // 4. Emergency Stop (NOT-HALT) - highest priority safety override
+   //    Freeze LatchLift and monostable fork commands (Forks Left/Right = 0
+   //    in Factory I/O causes spring-return retraction, NOT freeze!) so a
+   //    pallet being lifted or carried is never yanked or dropped mid-air.
+   // =========================================================================
+   IF #EStopTripped THEN
+      #FaultActive := TRUE;
+      #FaultCode := 1;
+      #SystemRunning := FALSE;
+      #CycleStopPending := FALSE;
+      IF #LatchLift THEN
+         #HasPallet := TRUE;
+      END_IF;
+      // Remember the interrupted step so recovery can book the pallet correctly.
+      // A second E-Stop during recovery must not overwrite it (except 940/950,
+      // where the rescued pallet is already being set down on Unload).
+      IF (#Step < 900) OR (#Step = 940) OR (#Step = 950) THEN
+         #InterruptedStep := #Step;
+      END_IF;
+      #TargetPosCmd := 0;
+      #enCraneTimer := FALSE;
+      #enLiftTimer := FALSE;
+      #Step := 900;
+   END_IF;
+
+   // =========================================================================
+   // 5. Start / Graceful Stop (Zyklusstopp) handling
+   // =========================================================================
+   IF (NOT #EStopTripped) AND (NOT #FaultActive) THEN
+      IF #StartEdge OR #webStart THEN
+         #SystemRunning := TRUE;
+         #CycleStopPending := FALSE;
+      END_IF;
+
+      IF #StopPressed OR #webStop THEN
+         IF #Step = 0 THEN
+            #SystemRunning := FALSE;
+            #CycleStopPending := FALSE;
+         ELSE
+            #CycleStopPending := TRUE;
+         END_IF;
+      END_IF;
+   END_IF;
+
+   // Reset non-blocking info faults (2=Full, 3=Slot Empty, 4=Invalid Slot, 5=Slot Occupied)
+   // and sweep any pallet resting between At Unload and At Exit sensors
+   IF (#ResetEdge OR #webReset) AND (NOT #EStopTripped) AND (#Step = 0) THEN
+      #FaultActive := FALSE;
+      #FaultCode := 0;
+      #UnloadPending := TRUE;
+   END_IF;
+
+   // Default timer enable flags reset each scan; active step sets them TRUE
+   #enCraneTimer := FALSE;
+   #enLiftTimer  := FALSE;
+
+   // =========================================================================
+   // 6. GRAFCET Sequential State Machine (Schrittkette - DIN EN 60848)
+   //    Step 0       : Idle / Dispatcher
+   //    Step 100-180 : Store cycle (Einlagerung)
+   //    Step 200-270 : Retrieve cycle (Auslagerung)
+   //    Step 900-950 : E-Stop Hold & Homing Recovery (Grundstellungsfahrt)
+   // =========================================================================
+   CASE #Step OF
+      // -----------------------------------------------------------------------
+      // IDLE / DISPATCHER
+      // -----------------------------------------------------------------------
+      0:
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         #ActiveSlot := 0;
+
+         // Web motion commands are only valid while the system is running.
+         // Drop them when stopped so an old command cannot start the crane later.
+         IF (NOT #SystemRunning) AND (#webStoreCmd OR #webRetSpecCmd OR #webRetFifoCmd) THEN
+            "DB_Warehouse".Web_Cmd := 0;
+            "DB_Warehouse".Web_TargetSlot := 0;
+         END_IF;
+
+         IF #i_FioRunning AND #SystemRunning AND (NOT #FaultActive) AND (NOT #EStopTripped) AND #i_AtMiddle THEN
+            #UnloadFree := (NOT #BoxAtUnload) AND (NOT #UnloadPending);
+
+            // Priority A: Explicit Web Retrieve Specific Slot (Web_Cmd = 2)
+            IF #webRetSpecCmd THEN
+               IF (#WebSlot < 1) OR (#WebSlot > 54) THEN
+                  #FaultActive := TRUE;
+                  #FaultCode := 4;
+               ELSIF "DB_Warehouse".Slots[#WebSlot] = 0 THEN
+                  #FaultActive := TRUE;
+                  #FaultCode := 3;
+               ELSIF #UnloadFree THEN
+                  #ActiveSlot := #WebSlot;
+                  #Step := 200;
+               END_IF;
+
+            // Priority B: Web Retrieve FIFO oldest pallet (Web_Cmd = 3)
+            ELSIF #webRetFifoCmd THEN
+               #FoundSlot := 0;
+               #MinOrder := 2147483647;
+               FOR #i := 1 TO 54 DO
+                  IF ("DB_Warehouse".Slots[#i] = 1) AND ("DB_Warehouse".SlotOrder[#i] > 0) THEN
+                     IF "DB_Warehouse".SlotOrder[#i] < #MinOrder THEN
+                        #MinOrder := "DB_Warehouse".SlotOrder[#i];
+                        #FoundSlot := #i;
+                     END_IF;
+                  END_IF;
+               END_FOR;
+               IF #FoundSlot = 0 THEN
+                  #FaultActive := TRUE;
+                  #FaultCode := 3;
+               ELSIF #UnloadFree THEN
+                  #ActiveSlot := #FoundSlot;
+                  #Step := 200;
+               END_IF;
+            END_IF;
+
+            // Acknowledge a retrieve only once it was started or rejected.
+            // While Unload is occupied it stays pending and is retried every scan.
+            IF (#webRetSpecCmd OR #webRetFifoCmd) AND ((#Step <> 0) OR #FaultActive) THEN
+               "DB_Warehouse".Web_Cmd := 0;
+               "DB_Warehouse".Web_TargetSlot := 0;
+            END_IF;
+
+            // Priority C: Store Cycle (selector switch in Auto, or Web_Cmd = 1)
+            IF (#Step = 0) AND (NOT #FaultActive) AND #BoxAtLoad
+               AND (("DB_Warehouse".AutoStoreEnable AND #i_Auto) OR #webStoreCmd) THEN
+               #FoundSlot := 0;
+               // Web_TargetSlot belongs to the store cycle only together with Web_Cmd = 1
+               IF #webStoreCmd AND (#WebSlot >= 1) AND (#WebSlot <= 54) THEN
+                  IF "DB_Warehouse".Slots[#WebSlot] = 0 THEN
+                     #FoundSlot := #WebSlot;
+                  ELSE
+                     #FaultActive := TRUE;
+                     #FaultCode := 5; // Requested slot is occupied
+                  END_IF;
+               ELSE
+                  FOR #i := 1 TO 54 DO
+                     IF "DB_Warehouse".Slots[#i] = 0 THEN
+                        #FoundSlot := #i;
+                        EXIT;
+                     END_IF;
+                  END_FOR;
+                  IF #FoundSlot = 0 THEN
+                     #FaultActive := TRUE;
+                     #FaultCode := 2; // Warehouse Full
+                  END_IF;
+               END_IF;
+
+               IF #webStoreCmd THEN
+                  "DB_Warehouse".Web_Cmd := 0;
+                  "DB_Warehouse".Web_TargetSlot := 0;
+               END_IF;
+
+               IF #FoundSlot > 0 THEN
+                  #ActiveSlot := #FoundSlot;
+                  #Step := 100;
+               END_IF;
+            END_IF;
+         END_IF;
+
+      // -----------------------------------------------------------------------
+      // STORE SEQUENCE (EINLAGERUNG): Load Conveyor -> Rack Cell [ActiveSlot]
+      // -----------------------------------------------------------------------
+      100: // Move crane to Rest/Home (55), forks centered & lowered
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         IF #i_AtMiddle THEN
+            #LatchLift := FALSE;
+            #TargetPosCmd := 55;
+            #enCraneTimer := NOT #i_MovingX AND NOT #i_MovingZ;
+            IF #tCraneSettle.Q THEN
+               #enCraneTimer := FALSE;
+               #Step := 110;
+            END_IF;
+         END_IF;
+
+      110: // Extend forks LEFT under pallet at Load Conveyor
+         #cmdForksLeft := TRUE;
+         #cmdForksRight := FALSE;
+         IF #i_AtLeft THEN
+            #Step := 120;
+         END_IF;
+
+      120: // Lift pallet off Load Conveyor
+         #cmdForksLeft := TRUE;
+         #cmdForksRight := FALSE;
+         #LatchLift := TRUE;
+         #enLiftTimer := NOT #i_MovingZ;
+         IF #tLiftWait.Q THEN
+            #enLiftTimer := FALSE;
+            #HasPallet := TRUE;
+            #Step := 130;
+         END_IF;
+
+      130: // Retract forks to middle with pallet lifted
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         #LatchLift := TRUE;
+         IF #i_AtMiddle THEN
+            #Step := 140;
+         END_IF;
+
+      140: // Travel crane to target rack cell (1..54)
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         #LatchLift := TRUE;
+         IF #i_AtMiddle THEN
+            #TargetPosCmd := INT_TO_DINT(#ActiveSlot);
+            #enCraneTimer := NOT #i_MovingX AND NOT #i_MovingZ;
+            IF #tCraneSettle.Q THEN
+               #enCraneTimer := FALSE;
+               #Step := 150;
+            END_IF;
+         END_IF;
+
+      150: // Extend forks RIGHT into target rack cell
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := TRUE;
+         #LatchLift := TRUE;
+         IF #i_AtRight THEN
+            #Step := 160;
+         END_IF;
+
+      160: // Lower pallet onto rack shelf & update inventory DB
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := TRUE;
+         #LatchLift := FALSE;
+         #enLiftTimer := NOT #i_MovingZ;
+         IF #tLiftWait.Q THEN
+            #enLiftTimer := FALSE;
+            #HasPallet := FALSE;
+            IF (#ActiveSlot >= 1) AND (#ActiveSlot <= 54) THEN
+               "DB_Warehouse".Slots[#ActiveSlot] := 1;
+               "DB_Warehouse".OrderSeq := "DB_Warehouse".OrderSeq + 1;
+               "DB_Warehouse".SlotOrder[#ActiveSlot] := "DB_Warehouse".OrderSeq;
+               "DB_Warehouse".Stats_StoredCount := "DB_Warehouse".Stats_StoredCount + 1;
+            END_IF;
+            #Step := 170;
+         END_IF;
+
+      170: // Retract forks back to middle
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         #LatchLift := FALSE;
+         IF #i_AtMiddle THEN
+            #Step := 180;
+         END_IF;
+
+      180: // Return crane to Rest/Home (55) & finish cycle
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         #LatchLift := FALSE;
+         IF #i_AtMiddle THEN
+            #TargetPosCmd := 55;
+            #enCraneTimer := NOT #i_MovingX AND NOT #i_MovingZ;
+            IF #tCraneSettle.Q THEN
+               #enCraneTimer := FALSE;
+               #ActiveSlot := 0;
+               IF #CycleStopPending THEN
+                  #SystemRunning := FALSE;
+                  #CycleStopPending := FALSE;
+               END_IF;
+               #Step := 0;
+            END_IF;
+         END_IF;
+
+      // -----------------------------------------------------------------------
+      // RETRIEVE SEQUENCE (AUSLAGERUNG): Rack Cell [ActiveSlot] -> Unload Conv
+      // -----------------------------------------------------------------------
+      200: // Move crane to target rack cell (1..54), forks centered & lowered
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         IF #i_AtMiddle THEN
+            #LatchLift := FALSE;
+            #TargetPosCmd := INT_TO_DINT(#ActiveSlot);
+            #enCraneTimer := NOT #i_MovingX AND NOT #i_MovingZ;
+            IF #tCraneSettle.Q THEN
+               #enCraneTimer := FALSE;
+               #Step := 210;
+            END_IF;
+         END_IF;
+
+      210: // Extend forks RIGHT into target rack cell
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := TRUE;
+         #LatchLift := FALSE;
+         IF #i_AtRight THEN
+            #Step := 220;
+         END_IF;
+
+      220: // Lift pallet off rack shelf & clear inventory DB
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := TRUE;
+         #LatchLift := TRUE;
+         #enLiftTimer := NOT #i_MovingZ;
+         IF #tLiftWait.Q THEN
+            #enLiftTimer := FALSE;
+            #HasPallet := TRUE;
+            IF (#ActiveSlot >= 1) AND (#ActiveSlot <= 54) THEN
+               "DB_Warehouse".Slots[#ActiveSlot] := 0;
+               "DB_Warehouse".SlotOrder[#ActiveSlot] := 0;
+               "DB_Warehouse".Stats_RetrievedCount := "DB_Warehouse".Stats_RetrievedCount + 1;
+            END_IF;
+            #Step := 230;
+         END_IF;
+
+      230: // Retract forks to middle with pallet lifted
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         #LatchLift := TRUE;
+         IF #i_AtMiddle THEN
+            #Step := 240;
+         END_IF;
+
+      240: // Travel crane back to Rest/Home (55) with pallet lifted
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         #LatchLift := TRUE;
+         IF #i_AtMiddle THEN
+            #TargetPosCmd := 55;
+            #enCraneTimer := NOT #i_MovingX AND NOT #i_MovingZ;
+            IF #tCraneSettle.Q THEN
+               #enCraneTimer := FALSE;
+               #Step := 250;
+            END_IF;
+         END_IF;
+
+      250: // Wait until Unload Conveyor clear, then extend forks RIGHT
+         #cmdForksLeft := FALSE;
+         #LatchLift := TRUE;
+         IF (NOT #BoxAtUnload) AND (NOT #UnloadPending) THEN
+            #cmdForksRight := TRUE;
+         ELSE
+            #cmdForksRight := FALSE;
+         END_IF;
+         IF #i_AtRight THEN
+            #Step := 260;
+         END_IF;
+
+      260: // Lower pallet onto Unload Conveyor
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := TRUE;
+         #LatchLift := FALSE;
+         #enLiftTimer := NOT #i_MovingZ;
+         IF #tLiftWait.Q THEN
+            #enLiftTimer := FALSE;
+            #HasPallet := FALSE;
+            #Step := 270;
+         END_IF;
+
+      270: // Retract forks back to middle, trigger Unload/Exit sweep & finish cycle
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         #LatchLift := FALSE;
+         IF #i_AtMiddle THEN
+            #UnloadPending := TRUE;
+            #ActiveSlot := 0;
+            IF #CycleStopPending THEN
+               #SystemRunning := FALSE;
+               #CycleStopPending := FALSE;
+            END_IF;
+            #Step := 0;
+         END_IF;
+
+      // -----------------------------------------------------------------------
+      // FAULT / E-STOP HOLD & SAFE HOMING WITH DISCHARGE
+      // (GRUNDSTELLUNGSFAHRT MIT AUSSCHLEUSUNG)
+      // -----------------------------------------------------------------------
+      900: // Hold all frozen fork & lift states until E-Stop released & Reset pressed
+         IF (NOT #EStopTripped) AND (#ResetEdge OR #webReset) THEN
+            IF #LatchLift THEN
+               #Step := 905; // Finish lifting clear of rails before retracting forks
+            ELSE
+               #Step := 907; // Finish lowering before retracting forks
+            END_IF;
+         END_IF;
+
+      905: // Ensure lifted pallet clears conveyor/rack rails before retracting
+         #LatchLift := TRUE;
+         #enLiftTimer := NOT #i_MovingZ;
+         IF #tLiftWait.Q THEN
+            #enLiftTimer := FALSE;
+            #HasPallet := TRUE;
+            // E-Stop hit while lifting out of the rack: the pallet has left its cell
+            IF (#InterruptedStep = 220) AND (#ActiveSlot >= 1) AND (#ActiveSlot <= 54) THEN
+               "DB_Warehouse".Slots[#ActiveSlot] := 0;
+               "DB_Warehouse".SlotOrder[#ActiveSlot] := 0;
+               "DB_Warehouse".Stats_RetrievedCount := "DB_Warehouse".Stats_RetrievedCount + 1;
+            END_IF;
+            #InterruptedStep := 0;
+            #Step := 910;
+         END_IF;
+
+      907: // Ensure an interrupted lowering move has finished before retracting
+         #LatchLift := FALSE;
+         #enLiftTimer := NOT #i_MovingZ;
+         IF #tLiftWait.Q THEN
+            #enLiftTimer := FALSE;
+            #HasPallet := FALSE; // Forks are down: any pallet now rests below them
+            CASE #InterruptedStep OF
+               160: // Pallet was set down in its rack cell: book it
+                  IF (#ActiveSlot >= 1) AND (#ActiveSlot <= 54) THEN
+                     "DB_Warehouse".Slots[#ActiveSlot] := 1;
+                     "DB_Warehouse".OrderSeq := "DB_Warehouse".OrderSeq + 1;
+                     "DB_Warehouse".SlotOrder[#ActiveSlot] := "DB_Warehouse".OrderSeq;
+                     "DB_Warehouse".Stats_StoredCount := "DB_Warehouse".Stats_StoredCount + 1;
+                  END_IF;
+               260, 270, 940, 950: // Pallet was set down on Unload: sweep it to Exit
+                  #UnloadPending := TRUE;
+            END_CASE;
+            #InterruptedStep := 0;
+            #Step := 910;
+         END_IF;
+
+      910: // Retract forks safely to middle while preserving LatchLift
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         IF #i_AtMiddle THEN
+            #Step := 920;
+         END_IF;
+
+      920: // Return crane to Rest/Home (55) while preserving LatchLift
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         IF #i_AtMiddle THEN
+            #TargetPosCmd := 55;
+            #enCraneTimer := NOT #i_MovingX AND NOT #i_MovingZ;
+            IF #tCraneSettle.Q THEN
+               #enCraneTimer := FALSE;
+               IF #HasPallet OR #LatchLift THEN
+                  #Step := 930; // Discharge rescued pallet onto Unload Conveyor
+               ELSE
+                  #LatchLift := FALSE;
+                  #FaultActive := FALSE;
+                  #FaultCode := 0;
+                  #ActiveSlot := 0;
+                  #Step := 0;
+               END_IF;
+            END_IF;
+         END_IF;
+
+      930: // Wait until Unload Conveyor clear, then extend forks RIGHT
+         #cmdForksLeft := FALSE;
+         #LatchLift := TRUE;
+         IF (NOT #BoxAtUnload) AND (NOT #UnloadPending) THEN
+            #cmdForksRight := TRUE;
+         ELSE
+            #cmdForksRight := FALSE;
+         END_IF;
+         IF #i_AtRight THEN
+            #Step := 940;
+         END_IF;
+
+      940: // Lower rescued pallet cleanly onto Unload Conveyor
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := TRUE;
+         #LatchLift := FALSE;
+         #enLiftTimer := NOT #i_MovingZ;
+         IF #tLiftWait.Q THEN
+            #enLiftTimer := FALSE;
+            #HasPallet := FALSE;
+            #Step := 950;
+         END_IF;
+
+      950: // Retract forks back to middle, trigger Unload/Exit sweep & clear fault
+         #cmdForksLeft := FALSE;
+         #cmdForksRight := FALSE;
+         #LatchLift := FALSE;
+         IF #i_AtMiddle THEN
+            #UnloadPending := TRUE;
+            #FaultActive := FALSE;
+            #FaultCode := 0;
+            #ActiveSlot := 0;
+            #Step := 0;
+         END_IF;
+
+      ELSE
+         #Step := 900;
+   END_CASE;
+
+   // Update IEC timers ONCE per scan right after CASE statement
+   #tCraneSettle(IN := #enCraneTimer, PT := T#500ms);
+   #tLiftWait(IN := #enLiftTimer, PT := T#600ms);
+
+   // =========================================================================
+   // 7. Conveyor interlocks (do not move box while crane forks are active)
+   // =========================================================================
+   #AllowLoadFeed := #i_FioRunning
+                     AND #SystemRunning
+                     AND (NOT #FaultActive)
+                     AND (NOT #BoxAtLoad)
+                     AND #i_AtMiddle
+                     AND (NOT #cmdForksLeft)
+                     AND (#Step <> 100) AND (#Step <> 110)
+                     AND (#Step <> 120) AND (#Step <> 130);
+
+   #q_EntryConv := #AllowLoadFeed;
+   #q_LoadConv  := #AllowLoadFeed;
+
+   // Steps 250/930 wait for Unload to clear with the forks still centered, so the
+   // conveyor must keep running there or the crane would wait forever.
+   #UnloadSafe := #i_FioRunning
+                  AND (NOT #EStopTripped)
+                  AND #i_AtMiddle
+                  AND (NOT #cmdForksRight)
+                  AND (#Step <> 260) AND (#Step <> 270)
+                  AND (#Step <> 940) AND (#Step <> 950);
+
+   #tUnloadTimeout(IN := #UnloadPending AND #UnloadSafe, PT := T#7s);
+   IF #BoxAtExit OR #tUnloadTimeout.Q THEN
+      #UnloadPending := FALSE;
+   END_IF;
+
+   #tExitRun(IN := (#UnloadPending OR #BoxAtUnload OR #BoxAtExit) AND #UnloadSafe, PT := T#3s);
+   #q_UnloadConv := #tExitRun.Q AND #UnloadSafe;
+   #q_ExitConv   := #tExitRun.Q AND #UnloadSafe;
+
+   // =========================================================================
+   // 8. Hard safety interlocks on crane actuators & panel indicator lamps
+   // =========================================================================
+   #q_ForksLeft  := #cmdForksLeft  AND (NOT #cmdForksRight) AND (NOT #i_MovingX) AND (NOT #i_MovingZ);
+   #q_ForksRight := #cmdForksRight AND (NOT #cmdForksLeft)  AND (NOT #i_MovingX) AND (NOT #i_MovingZ);
+   #q_Lift       := #LatchLift;
+   #q_TargetPos  := #TargetPosCmd;
+
+   #q_StartLight := #SystemRunning AND (NOT #FaultActive);
+   #q_StopLight  := (NOT #SystemRunning) OR #CycleStopPending;
+   #q_ResetLight := #FaultActive AND #BlinkBit;
+
+   // =========================================================================
+   // 9. Update DB_Warehouse live telemetry snapshot for Web WMS / Watch Table
+   // =========================================================================
+   #CountStored := 0;
+   FOR #i := 1 TO 54 DO
+      IF "DB_Warehouse".Slots[#i] = 1 THEN
+         #CountStored := #CountStored + 1;
+      END_IF;
+   END_FOR;
+
+   "DB_Warehouse".TotalStored    := #CountStored;
+   "DB_Warehouse".CurrentStep    := #Step;
+   "DB_Warehouse".ActiveSlot     := #ActiveSlot;
+   "DB_Warehouse".FaultCode      := #FaultCode;
+   "DB_Warehouse".TargetPosition := #TargetPosCmd;
+   "DB_Warehouse".SystemRunning  := #SystemRunning;
+   "DB_Warehouse".ModeAuto       := #i_Auto;
+   "DB_Warehouse".FaultActive    := #FaultActive;
+   "DB_Warehouse".EStopActive    := #EStopTripped;
+   "DB_Warehouse".CraneBusy      := (#Step <> 0);
+   "DB_Warehouse".BoxAtEntry     := #BoxAtEntry;
+   "DB_Warehouse".BoxAtLoad      := #BoxAtLoad;
+   "DB_Warehouse".BoxAtUnload    := #BoxAtUnload;
+   "DB_Warehouse".BoxAtExit      := #BoxAtExit;
+   "DB_Warehouse".CraneMovingX   := #i_MovingX;
+   "DB_Warehouse".CraneMovingZ   := #i_MovingZ;
+   "DB_Warehouse".ForkAtLeft     := #i_AtLeft;
+   "DB_Warehouse".ForkAtMiddle   := #i_AtMiddle;
+   "DB_Warehouse".ForkAtRight    := #i_AtRight;
+   "DB_Warehouse".LiftActive     := #LatchLift;
+END_FUNCTION_BLOCK
+
+DATA_BLOCK "IDB_Warehouse_Control"
+VERSION : 0.1
+NON_RETAIN
+"FB_Warehouse_Control"
+
+BEGIN
+END_DATA_BLOCK
+
+ORGANIZATION_BLOCK "Main"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+   VAR_TEMP
+      wTargetPos : DInt;
+   END_VAR
+
+BEGIN
+   "IDB_Warehouse_Control"(
+      i_AtEntry    := %I0.0,
+      i_AtLoad     := %I0.1,
+      i_AtLeft     := %I0.2,
+      i_AtMiddle   := %I0.3,
+      i_AtRight    := %I0.4,
+      i_AtUnload   := %I0.5,
+      i_AtExit     := %I0.6,
+      i_MovingX    := %I0.7,
+      i_MovingZ    := %I1.0,
+      i_Start      := %I1.1,
+      i_Reset      := %I1.2,
+      i_Stop       := %I1.3,
+      i_EStop      := %I1.4,
+      i_Auto       := %I1.5,
+      i_FioRunning := %I1.6,
+      q_EntryConv  => %Q0.0,
+      q_LoadConv   => %Q0.1,
+      q_ForksLeft  => %Q0.2,
+      q_ForksRight => %Q0.3,
+      q_Lift       => %Q0.4,
+      q_UnloadConv => %Q0.5,
+      q_ExitConv   => %Q0.6,
+      q_StartLight => %Q0.7,
+      q_ResetLight => %Q1.0,
+      q_StopLight  => %Q1.1,
+      q_TargetPos  => #wTargetPos
+   );
+
+   %QD30 := DINT_TO_DWORD(#wTargetPos);
+END_ORGANIZATION_BLOCK

@@ -1,0 +1,727 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hochregallager WMS · S7-1500 Digital Twin</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #0b1118;
+    --panel: #121b26;
+    --panel-2: #172331;
+    --border: #253447;
+    --text: #e6eef7;
+    --muted: #8ea4bc;
+    --ok: #10b981;
+    --ok-soft: rgba(16, 185, 129, 0.16);
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.18);
+    --err: #ef4444;
+    --err-soft: rgba(239, 68, 68, 0.18);
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.16);
+    --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    --sans: "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+    padding: 14px 20px;
+    background: linear-gradient(180deg, #162230, #101822);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    flex-direction: column;
+    margin-right: auto;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 17px;
+    letter-spacing: 0.06em;
+    font-weight: 700;
+  }
+  .brand span {
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-family: var(--mono);
+    border: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--err);
+    box-shadow: 0 0 8px var(--err);
+  }
+  .pill.online { border-color: rgba(16, 185, 129, 0.5); background: var(--ok-soft); }
+  .pill.online .dot { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+  .pill.step { border-color: rgba(56, 189, 248, 0.45); background: var(--accent-soft); color: #bae6fd; }
+  .pill.fault { border-color: rgba(239, 68, 68, 0.6); background: var(--err-soft); color: #fecaca; }
+  .occ-box {
+    display: flex;
+    align-items: center;
+    min-height: 32px;
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .bar {
+    width: 110px;
+    height: 8px;
+    background: #1f2e40;
+    border-radius: 99px;
+    overflow: hidden;
+  }
+  .bar > div {
+    height: 100%;
+    background: linear-gradient(90deg, #0ea5e9, #10b981);
+    width: 0%;
+    transition: width 0.25s ease;
+  }
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: minmax(520px, 1.45fr) minmax(340px, 1fr);
+    gap: 16px;
+    padding: 16px 20px;
+    max-width: 1600px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  @media (max-width: 1020px) {
+    main { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+  }
+  .card-head h2 {
+    margin: 0;
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+  }
+  .legend {
+    display: flex;
+    gap: 12px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .legend i {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+  .rack-grid {
+    display: grid;
+    grid-template-columns: 44px repeat(9, minmax(46px, 1fr));
+    gap: 7px;
+    align-items: stretch;
+    flex: 1;
+  }
+  .row-label {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--panel-2);
+    border-radius: 6px;
+    border: 1px solid var(--border);
+  }
+  .slot {
+    position: relative;
+    min-height: 62px;
+    border-radius: 7px;
+    border: 1px solid #2b3c52;
+    background: #0f1722;
+    color: var(--muted);
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    cursor: pointer;
+    transition: transform 0.1s ease, border-color 0.15s ease, background 0.15s ease;
+    font-family: var(--mono);
+    text-align: left;
+  }
+  .slot:hover { transform: translateY(-1px); border-color: #4f6b8d; }
+  .slot.occupied {
+    background: linear-gradient(160deg, rgba(16, 185, 129, 0.28), rgba(6, 95, 70, 0.34));
+    border-color: rgba(16, 185, 129, 0.72);
+    color: #d1fae5;
+  }
+  .slot.active-target {
+    background: linear-gradient(160deg, rgba(245, 158, 11, 0.32), rgba(146, 64, 14, 0.42));
+    border-color: var(--warn);
+    color: #fef3c7;
+    animation: pulse 1.1s infinite ease-in-out;
+  }
+  .slot.selected {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-color: var(--accent);
+  }
+  @keyframes pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.55); }
+    50% { box-shadow: 0 0 0 5px rgba(245, 158, 11, 0); }
+  }
+  .slot .num { font-size: 13px; font-weight: 700; }
+  .slot .meta { font-size: 10px; opacity: 0.88; }
+  .slot .state-tag {
+    font-size: 9px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    opacity: 0.8;
+  }
+  .action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .action-info { font-size: 13px; }
+  .action-info strong { color: var(--accent); font-family: var(--mono); }
+  .btn-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .btn-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  button.btn {
+    border: 1px solid var(--border);
+    background: #1b2838;
+    color: var(--text);
+    padding: 9px 12px;
+    border-radius: 7px;
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+  }
+  button.btn:hover:not(:disabled) { filter: brightness(1.15); }
+  button.btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  .btn.start { background: #065f46; border-color: #10b981; color: #d1fae5; }
+  .btn.stop { background: #7f1d1d; border-color: #ef4444; color: #fee2e2; }
+  .btn.reset { background: #1e3a8a; border-color: #3b82f6; color: #dbeafe; }
+  .btn.fifo { background: #78350f; border-color: #f59e0b; color: #fef3c7; }
+  .btn.primary { background: #0c4a6e; border-color: #38bdf8; color: #e0f2fe; }
+  .btn.danger { background: #3b1d24; border-color: #be123c; color: #fecdd3; }
+  .switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    font-size: 12px;
+  }
+  .toggle {
+    position: relative;
+    width: 44px;
+    height: 24px;
+    display: inline-block;
+  }
+  .toggle input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; inset: 0; cursor: pointer;
+    background: #334155; border-radius: 99px; transition: 0.18s;
+  }
+  .slider::before {
+    content: ""; position: absolute; width: 18px; height: 18px; left: 3px; top: 3px;
+    background: #f8fafc; border-radius: 50%; transition: 0.18s;
+  }
+  .toggle input:checked + .slider { background: var(--ok); }
+  .toggle input:checked + .slider::before { transform: translateX(20px); }
+  .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .kpi {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 9px 10px;
+    text-align: center;
+  }
+  .kpi .val { font-family: var(--mono); font-size: 20px; font-weight: 700; color: var(--accent); }
+  .kpi .lbl { font-size: 11px; color: var(--muted); }
+  .leds {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+  .led {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 5px 7px;
+    border-radius: 5px;
+    background: #0e1620;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .led .lamp {
+    width: 8px; height: 8px; border-radius: 50%; background: #334155; flex-shrink: 0;
+  }
+  .led.on { color: #ecfdf5; border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.12); }
+  .led.on .lamp { background: var(--ok); box-shadow: 0 0 7px var(--ok); }
+  .led.err.on { color: #fee2e2; border-color: rgba(239, 68, 68, 0.7); background: var(--err-soft); }
+  .led.err.on .lamp { background: var(--err); box-shadow: 0 0 7px var(--err); }
+  .log-box {
+    background: #0a1017;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px;
+    height: 150px;
+    overflow-y: auto;
+    font-family: var(--mono);
+    font-size: 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .log-line { display: flex; gap: 8px; border-bottom: 1px solid rgba(37, 52, 71, 0.45); padding-bottom: 3px; }
+  .log-line .ts { color: #64748b; flex-shrink: 0; }
+  .log-line .tag { flex-shrink: 0; font-weight: 700; min-width: 64px; }
+  .tag-STORE { color: #34d399; }
+  .tag-RETRIEVE { color: #38bdf8; }
+  .tag-FAULT { color: #f87171; }
+  .tag-RECOVERY { color: #a7f3d0; }
+  .tag-CMD { color: #fbbf24; }
+  .tag-CONN, .tag-SYSTEM, .tag-CONFIG { color: #94a3b8; }
+  .offline-banner {
+    background: var(--err-soft);
+    border: 1px solid rgba(239, 68, 68, 0.5);
+    color: #fecaca;
+    padding: 8px 12px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-family: var(--mono);
+    display: none;
+  }
+  .cfg-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .cfg-row input {
+    background: #0d1520;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 5px 8px;
+    font-family: var(--mono);
+    font-size: 11px;
+    width: 115px;
+  }
+  .cfg-row input.num { width: 52px; }
+  #toast {
+    position: fixed;
+    bottom: 18px;
+    right: 20px;
+    background: #172331;
+    border: 1px solid var(--accent);
+    color: var(--text);
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 12px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s ease;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  }
+  #toast.show { opacity: 1; }
+  #toast.err { border-color: var(--err); background: #2c1317; color: #fecaca; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>HOCHREGALLAGER WMS · S7-1500 DIGITAL TWIN</h1>
+    <span>High-bay warehouse, 54 cells · DB_Warehouse [DB1] · ISO-on-TCP</span>
+  </div>
+  <div id="connPill" class="pill"><span class="dot"></span><span id="connText">OFFLINE</span></div>
+  <div id="stepPill" class="pill step">Step —</div>
+  <div id="faultPill" class="pill fault" style="display:none">Fault —</div>
+  <div class="occ-box">
+    <span id="occText">0 / 54 (0%)</span>
+    <div class="bar"><div id="occBar"></div></div>
+  </div>
+</header>
+
+<main>
+  <section class="card">
+    <div class="card-head">
+      <h2>Rack map (9 bays × 6 levels)</h2>
+      <div class="legend">
+        <span><i style="background:#1c2a3a;border:1px solid #35506d"></i>Empty</span>
+        <span><i style="background:#10b981"></i>Stored</span>
+        <span><i style="background:#f59e0b"></i>Crane active</span>
+        <span><i style="background:#38bdf8"></i>Selected</span>
+      </div>
+    </div>
+
+    <div id="offlineBanner" class="offline-banner"></div>
+    <div id="rackGrid" class="rack-grid"></div>
+
+    <div class="action-bar">
+      <div id="selectedInfo" class="action-info">Click any cell to store or retrieve a pallet.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button id="btnStoreSel" class="btn primary" disabled>Store in selected cell</button>
+        <button id="btnRetrieveSel" class="btn fifo" disabled>Retrieve selected cell</button>
+      </div>
+    </div>
+  </section>
+
+  <section style="display:flex;flex-direction:column;gap:14px;">
+    <div class="card">
+      <div class="card-head">
+        <h2>Control panel (Betriebsarten)</h2>
+        <span id="pollTs" style="font-size:11px;font-family:var(--mono);color:var(--muted)">—</span>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn start" onclick="sendCmd({action:'start'})">START</button>
+        <button class="btn stop" onclick="sendCmd({action:'stop'})">STOP (Zyklus)</button>
+        <button class="btn reset" onclick="sendCmd({action:'reset'})">RESET / HOME</button>
+      </div>
+
+      <div class="btn-row-2">
+        <button class="btn fifo" onclick="sendCmd({action:'retrieve_fifo'})">Retrieve FIFO (oldest)</button>
+        <button class="btn danger" onclick="confirmClear()">Clear inventory</button>
+      </div>
+
+      <div class="switch-row">
+        <span>Store incoming pallets automatically</span>
+        <label class="toggle">
+          <input id="autoStoreToggle" type="checkbox" checked onchange="sendCmd({action:'set_autostore', enabled:this.checked})">
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="kpis">
+        <div class="kpi"><div id="kpiStored" class="val">0</div><div class="lbl">Stored</div></div>
+        <div class="kpi"><div id="kpiTotalIn" class="val">0</div><div class="lbl">Total in</div></div>
+        <div class="kpi"><div id="kpiTotalOut" class="val">0</div><div class="lbl">Total out</div></div>
+      </div>
+
+      <div class="cfg-row">
+        <span>PLC:</span>
+        <input id="cfgHost" type="text" value="192.168.0.1" aria-label="PLC IP">
+        <span>DB:</span>
+        <input id="cfgDb" class="num" type="number" min="1" max="65535" value="1" aria-label="DB Number">
+        <button class="btn" style="padding:5px 10px" onclick="applyConfig()">Apply</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Sensors &amp; crane status</h2>
+        <span id="targetPosText" style="font-size:11px;font-family:var(--mono);color:var(--accent)">Target: —</span>
+      </div>
+      <div id="ledGrid" class="leds"></div>
+    </div>
+
+    <div class="card" style="flex:1">
+      <div class="card-head">
+        <h2>Event log (SQLite)</h2>
+      </div>
+      <div id="logBox" class="log-box"></div>
+    </div>
+  </section>
+</main>
+
+<div id="toast"></div>
+
+<script>
+const rackGrid = document.getElementById("rackGrid");
+const ledGrid = document.getElementById("ledGrid");
+const logBox = document.getElementById("logBox");
+const toastEl = document.getElementById("toast");
+
+let selectedSlot = null;
+let latestData = null;
+let latestConnected = false;
+let toastTimer = null;
+let cfgInitialized = false;
+
+const LED_DEFS = [
+  ["box_at_entry", "At Entry", false],
+  ["box_at_load", "At Load", false],
+  ["box_at_unload", "At Unload", false],
+  ["box_at_exit", "At Exit", false],
+  ["fork_at_left", "Fork Left", false],
+  ["fork_at_middle", "Fork Mid", false],
+  ["fork_at_right", "Fork Right", false],
+  ["crane_moving_x", "Moving X", false],
+  ["crane_moving_z", "Moving Z", false],
+  ["lift_active", "Lift Active", false],
+  ["mode_auto", "Mode Auto", false],
+  ["estop_active", "E-Stop", true],
+];
+
+// Build 9x6 rack matrix (Row 6 on top: 46..54, Row 1 on bottom: 1..9)
+const slotEls = {};
+for (let row = 6; row >= 1; row--) {
+  const rl = document.createElement("div");
+  rl.className = "row-label";
+  rl.textContent = "Lvl " + row;
+  rackGrid.appendChild(rl);
+  for (let col = 1; col <= 9; col++) {
+    const slotNum = (row - 1) * 9 + col;
+    const btn = document.createElement("button");
+    btn.className = "slot";
+    btn.type = "button";
+    btn.dataset.slot = String(slotNum);
+    btn.innerHTML = `<div class="num">#${slotNum}</div><div class="meta"></div><div class="state-tag">EMPTY</div>`;
+    btn.onclick = () => selectSlot(slotNum);
+    rackGrid.appendChild(btn);
+    slotEls[slotNum] = btn;
+  }
+}
+
+const ledEls = {};
+for (const [key, label, isErr] of LED_DEFS) {
+  const div = document.createElement("div");
+  div.className = "led" + (isErr ? " err" : "");
+  div.innerHTML = `<span class="lamp"></span><span>${label}</span>`;
+  ledGrid.appendChild(div);
+  ledEls[key] = div;
+}
+
+function showToast(msg, isErr = false) {
+  toastEl.textContent = msg;
+  toastEl.className = isErr ? "show err" : "show";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastEl.className = ""; }, 2800);
+}
+
+function selectSlot(slotNum) {
+  selectedSlot = slotNum;
+  updateSelectedUI();
+  renderRack();
+}
+
+function updateSelectedUI() {
+  const info = document.getElementById("selectedInfo");
+  const btnStore = document.getElementById("btnStoreSel");
+  const btnRet = document.getElementById("btnRetrieveSel");
+
+  if (!selectedSlot) {
+    info.textContent = "Click any cell to store or retrieve a pallet.";
+    btnStore.disabled = true;
+    btnRet.disabled = true;
+    return;
+  }
+  if (!latestData) {
+    info.textContent = `Cell #${selectedSlot}: no data from the PLC yet.`;
+    btnStore.disabled = true;
+    btnRet.disabled = true;
+    return;
+  }
+  const occ = latestData.slots[selectedSlot - 1] === 1;
+  const order = latestData.slot_order[selectedSlot - 1];
+  info.innerHTML = occ
+    ? `Cell <strong>#${selectedSlot}</strong>: STORED (FIFO #${order || "—"})`
+    : `Cell <strong>#${selectedSlot}</strong>: EMPTY, ready for the next pallet`;
+
+  btnStore.disabled = !latestConnected || occ;
+  btnRet.disabled = !latestConnected || !occ;
+  btnStore.onclick = () => sendCmd({ action: "store", slot: selectedSlot });
+  btnRet.onclick = () => sendCmd({ action: "retrieve_slot", slot: selectedSlot });
+}
+
+function renderRack() {
+  for (let s = 1; s <= 54; s++) {
+    const el = slotEls[s];
+    const occ = latestData ? latestData.slots[s - 1] === 1 : false;
+    const ord = latestData ? latestData.slot_order[s - 1] : 0;
+    const active = latestData ? latestData.active_slot === s : false;
+    el.className = "slot"
+      + (occ ? " occupied" : "")
+      + (active ? " active-target" : "")
+      + (selectedSlot === s ? " selected" : "");
+    el.querySelector(".meta").textContent = occ && ord > 0 ? `FIFO #${ord}` : "";
+    el.querySelector(".state-tag").textContent = !latestData ? "—" : active ? "ACTIVE" : (occ ? "STORED" : "EMPTY");
+  }
+}
+
+async function sendCmd(payload) {
+  try {
+    const res = await fetch("/api/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const body = await res.json();
+    if (!res.ok) {
+      showToast(body.error || "Command failed", true);
+    } else {
+      showToast(body.message || "Command sent");
+    }
+  } catch (err) {
+    showToast("Network error while calling the server: " + err.message, true);
+  }
+}
+
+function confirmClear() {
+  if (confirm("Clear the whole inventory (cells 1..54)? Only do this right after resetting the plant.")) {
+    sendCmd({ action: "clear_db" });
+  }
+}
+
+async function applyConfig() {
+  const host = document.getElementById("cfgHost").value.trim();
+  const dbNum = parseInt(document.getElementById("cfgDb").value, 10);
+  try {
+    const res = await fetch("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ host, db_num: dbNum }),
+    });
+    const body = await res.json();
+    showToast(body.message || body.error || "Updated", !res.ok);
+  } catch (err) {
+    showToast("Configuration update failed: " + err.message, true);
+  }
+}
+
+// No data from the current PLC yet: show blanks instead of the previous numbers
+function clearTelemetry() {
+  for (const id of ["kpiStored", "kpiTotalIn", "kpiTotalOut"]) document.getElementById(id).textContent = "—";
+  document.getElementById("occText").textContent = "— / 54";
+  document.getElementById("occBar").style.width = "0%";
+  document.getElementById("stepPill").textContent = "Step —";
+  document.getElementById("faultPill").style.display = "none";
+  document.getElementById("targetPosText").textContent = "Target: —";
+  for (const [key, , isErr] of LED_DEFS) ledEls[key].className = "led" + (isErr ? " err" : "");
+}
+
+async function poll() {
+  try {
+    const res = await fetch("/api/state", { cache: "no-store" });
+    const st = await res.json();
+    latestConnected = !!st.connected;
+    latestData = st.data;
+
+    if (!cfgInitialized) {
+      document.getElementById("cfgHost").value = st.plc_ip;
+      document.getElementById("cfgDb").value = st.db_num;
+      cfgInitialized = true;
+    }
+
+    const connPill = document.getElementById("connPill");
+    const connText = document.getElementById("connText");
+    const banner = document.getElementById("offlineBanner");
+
+    if (st.connected) {
+      connPill.className = "pill online";
+      connText.textContent = `ONLINE · ${st.plc_ip} (DB${st.db_num})`;
+      banner.style.display = "none";
+    } else {
+      connPill.className = "pill";
+      connText.textContent = `OFFLINE · ${st.plc_ip}`;
+      banner.style.display = "block";
+      banner.textContent = "Not connected to the PLC: " + (st.last_error || "unknown reason");
+    }
+
+    document.getElementById("pollTs").textContent = st.last_poll_ts ? `Updated: ${st.last_poll_ts}` : "Waiting for data...";
+
+    if (st.data) {
+      const d = st.data;
+      const pct = Math.round((d.total_stored / 54) * 100);
+      document.getElementById("occText").textContent = `${d.total_stored} / 54 (${pct}%)`;
+      document.getElementById("occBar").style.width = `${pct}%`;
+      document.getElementById("stepPill").textContent = `S${d.current_step}: ${d.step_label}`;
+
+      const fp = document.getElementById("faultPill");
+      if (d.fault_code > 0) {
+        fp.style.display = "inline-flex";
+        fp.textContent = `⚠ ${d.fault_label}`;
+      } else {
+        fp.style.display = "none";
+      }
+
+      document.getElementById("kpiStored").textContent = d.total_stored;
+      document.getElementById("kpiTotalIn").textContent = d.stats_stored_count;
+      document.getElementById("kpiTotalOut").textContent = d.stats_retrieved_count;
+      document.getElementById("targetPosText").textContent = `Target: ${d.target_position}`;
+
+      const toggle = document.getElementById("autoStoreToggle");
+      if (document.activeElement !== toggle) {
+        toggle.checked = !!d.auto_store_enable;
+      }
+
+      for (const [key, , isErr] of LED_DEFS) {
+        ledEls[key].className = "led" + (isErr ? " err" : "") + (d[key] ? " on" : "");
+      }
+    } else {
+      clearTelemetry();
+    }
+
+    renderRack();
+    updateSelectedUI();
+
+    logBox.innerHTML = (st.events || []).map(ev => {
+      const safeMsg = String(ev.message).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+      return `<div class="log-line"><span class="ts">${ev.ts}</span><span class="tag tag-${ev.event_type}">${ev.event_type}</span><span>${safeMsg}</span></div>`;
+    }).join("");
+  } catch (err) {
+    latestConnected = false;
+    document.getElementById("connPill").className = "pill";
+    document.getElementById("connText").textContent = "SERVER OFFLINE";
+  }
+}
+
+poll();
+setInterval(poll, 300);
+</script>
+</body>
+</html>
